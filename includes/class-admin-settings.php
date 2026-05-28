@@ -451,6 +451,107 @@ class HubSpot_Sync_Milli_Admin_Settings {
                     <p class="description"><?php esc_html_e( 'Logs detailed information about sync operations for debugging purposes.', 'hubspot-sync-milli' ); ?></p>
                 </td>
             </tr>
+
+            <tr>
+                <th scope="row"><?php esc_html_e( 'Serial Number Cleanup', 'hubspot-sync-milli' ); ?></th>
+                <td>
+                    <?php
+                    $cleanup_url = wp_nonce_url(
+                        admin_url( 'admin-post.php?action=hubspot_sync_milli_cleanup_serial_duplicates' ),
+                        'hubspot_sync_milli_cleanup_serial_duplicates'
+                    );
+                    $cleanup_dry_run_url = wp_nonce_url(
+                        admin_url( 'admin-post.php?action=hubspot_sync_milli_cleanup_serial_duplicates&dry_run=1' ),
+                        'hubspot_sync_milli_cleanup_serial_duplicates'
+                    );
+                    ?>
+                    <a href="<?php echo esc_url( $cleanup_url ); ?>" class="button button-secondary" onclick="return confirm('<?php echo esc_js( __( 'Run one-time cleanup to remove duplicate serial numbers from existing orders?', 'hubspot-sync-milli' ) ); ?>');">
+                        <?php esc_html_e( 'Run One-Time Serial Cleanup', 'hubspot-sync-milli' ); ?>
+                    </a>
+                    <a href="<?php echo esc_url( $cleanup_dry_run_url ); ?>" class="button" style="margin-left: 8px;" onclick="return confirm('<?php echo esc_js( __( 'Run dry run to preview serial cleanup changes without saving?', 'hubspot-sync-milli' ) ); ?>');">
+                        <?php esc_html_e( 'Dry Run Serial Cleanup', 'hubspot-sync-milli' ); ?>
+                    </a>
+                    <p class="description"><?php esc_html_e( 'This deduplicates historical Serial number item meta and the serial_numbers order meta. It runs in small chunks to avoid timeouts and is safe to run more than once.', 'hubspot-sync-milli' ); ?></p>
+
+                    <?php if ( isset( $_GET['serial_cleanup'] ) && $_GET['serial_cleanup'] === 'done' ) : ?>
+                        <p class="description" style="margin-top: 10px;">
+                            <?php
+                            $orders_scanned = isset( $_GET['orders_scanned'] ) ? absint( $_GET['orders_scanned'] ) : 0;
+                            $orders_updated = isset( $_GET['orders_updated'] ) ? absint( $_GET['orders_updated'] ) : 0;
+                            $items_updated = isset( $_GET['items_updated'] ) ? absint( $_GET['items_updated'] ) : 0;
+                            $duplicates_removed = isset( $_GET['duplicates_removed'] ) ? absint( $_GET['duplicates_removed'] ) : 0;
+                            $cleanup_mode = isset( $_GET['serial_cleanup_mode'] ) ? sanitize_text_field( wp_unslash( $_GET['serial_cleanup_mode'] ) ) : 'apply';
+                            $has_more = isset( $_GET['serial_cleanup_has_more'] ) && $_GET['serial_cleanup_has_more'] === '1';
+                            $next_page = isset( $_GET['serial_cleanup_next_page'] ) ? absint( $_GET['serial_cleanup_next_page'] ) : 1;
+                            $first_updated_order_number = isset( $_GET['first_updated_order_number'] ) ? sanitize_text_field( wp_unslash( $_GET['first_updated_order_number'] ) ) : '';
+                            $first_updated_order_date = isset( $_GET['first_updated_order_date'] ) ? sanitize_text_field( wp_unslash( $_GET['first_updated_order_date'] ) ) : '';
+                            $last_updated_order_number = isset( $_GET['last_updated_order_number'] ) ? sanitize_text_field( wp_unslash( $_GET['last_updated_order_number'] ) ) : '';
+                            $last_updated_order_date = isset( $_GET['last_updated_order_date'] ) ? sanitize_text_field( wp_unslash( $_GET['last_updated_order_date'] ) ) : '';
+
+                            if ( $cleanup_mode === 'dry-run' ) {
+                                echo esc_html(
+                                    sprintf(
+                                        __( 'Dry run complete. Orders scanned: %1$d, Orders that would be updated: %2$d, Items that would be updated: %3$d, Duplicates that would be removed: %4$d.', 'hubspot-sync-milli' ),
+                                        $orders_scanned,
+                                        $orders_updated,
+                                        $items_updated,
+                                        $duplicates_removed
+                                    )
+                                );
+                            } else {
+                                echo esc_html(
+                                    sprintf(
+                                        __( 'Cleanup complete. Orders scanned: %1$d, Orders updated: %2$d, Items updated: %3$d, Duplicates removed: %4$d.', 'hubspot-sync-milli' ),
+                                        $orders_scanned,
+                                        $orders_updated,
+                                        $items_updated,
+                                        $duplicates_removed
+                                    )
+                                );
+                            }
+                            ?>
+                        </p>
+
+                        <?php if ( $orders_updated > 0 && $first_updated_order_number !== '' && $last_updated_order_number !== '' ) : ?>
+                            <p class="description" style="margin-top: 4px;">
+                                <?php
+                                echo esc_html(
+                                    sprintf(
+                                        __( 'Updated order range this run: #%1$s (%2$s) through #%3$s (%4$s).', 'hubspot-sync-milli' ),
+                                        $first_updated_order_number,
+                                        $first_updated_order_date,
+                                        $last_updated_order_number,
+                                        $last_updated_order_date
+                                    )
+                                );
+                                ?>
+                            </p>
+                        <?php endif; ?>
+
+                        <?php if ( $has_more ) : ?>
+                            <?php
+                            $continue_url = wp_nonce_url(
+                                admin_url( 'admin-post.php?action=hubspot_sync_milli_cleanup_serial_duplicates&cleanup_page=' . $next_page ),
+                                'hubspot_sync_milli_cleanup_serial_duplicates'
+                            );
+                            $continue_dry_run_url = wp_nonce_url(
+                                admin_url( 'admin-post.php?action=hubspot_sync_milli_cleanup_serial_duplicates&dry_run=1&cleanup_page=' . $next_page ),
+                                'hubspot_sync_milli_cleanup_serial_duplicates'
+                            );
+                            ?>
+                            <p class="description" style="margin-top: 8px;">
+                                <?php esc_html_e( 'More orders remain to process. Continue from the next chunk:', 'hubspot-sync-milli' ); ?>
+                            </p>
+                            <a href="<?php echo esc_url( $continue_url ); ?>" class="button button-secondary" style="margin-top: 4px;">
+                                <?php esc_html_e( 'Continue Cleanup', 'hubspot-sync-milli' ); ?>
+                            </a>
+                            <a href="<?php echo esc_url( $continue_dry_run_url ); ?>" class="button" style="margin-top: 4px; margin-left: 8px;">
+                                <?php esc_html_e( 'Continue Dry Run', 'hubspot-sync-milli' ); ?>
+                            </a>
+                        <?php endif; ?>
+                    <?php endif; ?>
+                </td>
+            </tr>
         </table>
         <?php
     }

@@ -696,6 +696,7 @@ class HubSpot_Sync_Milli_Sync_Manager {
         $this->log_debug( "Processing serial number {$serial_number} for order {$order_id}" );
         
         $updated = false;
+        $serial_already_exists = false;
         $order_serial_numbers = array();
         
         // Process order items to find Milli product
@@ -704,6 +705,17 @@ class HubSpot_Sync_Milli_Sync_Manager {
             
             // Check if this is the Milli Vaginal Dilator product
             if ( stripos( $product_name, 'Milli Vaginal Dilator' ) !== false ) {
+                $existing_item_serials = $item->get_meta( 'Serial number', false );
+                $existing_item_serials = is_array( $existing_item_serials )
+                    ? array_values( array_filter( array_map( array( $this, 'normalize_meta_serial_value' ), $existing_item_serials ), 'strlen' ) )
+                    : array();
+
+                if ( in_array( (string) $serial_number, $existing_item_serials, true ) ) {
+                    $serial_already_exists = true;
+                    $this->log_debug( "Serial number {$serial_number} already exists on item {$item->get_id()}" );
+                    break;
+                }
+
                 // Add serial number to item meta
                 $item->add_meta_data( 'Serial number', $serial_number );
                 $item->save();
@@ -727,6 +739,10 @@ class HubSpot_Sync_Milli_Sync_Manager {
                 break; // Only process first Milli product found
             }
         }
+
+        if ( $serial_already_exists ) {
+            return true;
+        }
         
         if ( $updated ) {
             // Update order meta with all serial numbers
@@ -740,10 +756,15 @@ class HubSpot_Sync_Milli_Sync_Manager {
                 }
             }
             
-            $order->update_meta_data( 'serial_numbers', implode( ',', $all_serial_numbers ) );
-            $order->save();
-            
-            $this->log_debug( "Updated order {$order_id} with serial numbers: " . implode( ',', $all_serial_numbers ) );
+            $new_serial_numbers = implode( ',', $all_serial_numbers );
+
+            if ( $new_serial_numbers !== (string) $existing_serial_numbers ) {
+                $order->update_meta_data( 'serial_numbers', $new_serial_numbers );
+                $order->save();
+                $this->log_debug( "Updated order {$order_id} with serial numbers: {$new_serial_numbers}" );
+            } else {
+                $this->log_debug( "Order {$order_id} serial_numbers unchanged, skipping meta save" );
+            }
             
             // Trigger device sync for this order
             $this->sync_order_devices( $order );
@@ -759,6 +780,35 @@ class HubSpot_Sync_Milli_Sync_Manager {
         }
         
         return false;
+    }
+
+    /**
+     * Normalize WooCommerce meta values to a serial string.
+     *
+     * @param mixed $meta_value Raw meta value.
+     * @return string
+     */
+    private function normalize_meta_serial_value( $meta_value ) {
+        if ( is_object( $meta_value ) ) {
+            if ( method_exists( $meta_value, 'get_data' ) ) {
+                $data = $meta_value->get_data();
+                if ( is_array( $data ) && isset( $data['value'] ) ) {
+                    return (string) $data['value'];
+                }
+            }
+
+            if ( isset( $meta_value->value ) ) {
+                return (string) $meta_value->value;
+            }
+
+            return '';
+        }
+
+        if ( is_array( $meta_value ) ) {
+            return '';
+        }
+
+        return (string) $meta_value;
     }
     
     /**

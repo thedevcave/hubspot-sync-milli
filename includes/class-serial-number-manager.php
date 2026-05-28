@@ -45,6 +45,17 @@ class HubSpot_Sync_Milli_Serial_Number_Manager {
             
             // Check if this item matches the target product
             if ( stripos( $item_product_name, $product_name ) !== false ) {
+                $existing_item_serials = $item->get_meta( 'Serial number', false );
+                $existing_item_serials = is_array( $existing_item_serials )
+                    ? array_values( array_filter( array_map( array( __CLASS__, 'normalize_meta_serial_value' ), $existing_item_serials ), 'strlen' ) )
+                    : array();
+
+                if ( in_array( (string) $serial_number, $existing_item_serials, true ) ) {
+                    error_log( "[HubSpot Sync - Milli] DEBUG: Serial number {$serial_number} already present on item {$item_id}" );
+                    $item_found = true;
+                    break;
+                }
+
                 // Add serial number to item meta
                 $item->add_meta_data( 'Serial number', $serial_number );
                 $item->save();
@@ -79,6 +90,35 @@ class HubSpot_Sync_Milli_Serial_Number_Manager {
         do_action( 'hubspot_sync_milli_process_serial_number', $order_id, $serial_number );
         
         return true;
+    }
+
+    /**
+     * Normalize WooCommerce meta values to a serial string.
+     *
+     * @param mixed $meta_value Raw meta value.
+     * @return string
+     */
+    private static function normalize_meta_serial_value( $meta_value ) {
+        if ( is_object( $meta_value ) ) {
+            if ( method_exists( $meta_value, 'get_data' ) ) {
+                $data = $meta_value->get_data();
+                if ( is_array( $data ) && isset( $data['value'] ) ) {
+                    return (string) $data['value'];
+                }
+            }
+
+            if ( isset( $meta_value->value ) ) {
+                return (string) $meta_value->value;
+            }
+
+            return '';
+        }
+
+        if ( is_array( $meta_value ) ) {
+            return '';
+        }
+
+        return (string) $meta_value;
     }
     
     /**

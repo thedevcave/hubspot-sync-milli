@@ -96,6 +96,7 @@ class HubSpot_Sync_Milli {
         
         // AJAX endpoints
         add_action( 'wp_ajax_hubspot_sync_milli_test_connection', array( $this, 'test_connection' ) );
+        add_action( 'admin_post_hubspot_sync_milli_cleanup_serial_duplicates', array( $this, 'handle_cleanup_serial_duplicates' ) );
         
         // Add scripts and styles
         add_action( 'admin_enqueue_scripts', array( $this, 'admin_scripts' ) );
@@ -133,12 +134,21 @@ class HubSpot_Sync_Milli {
      * Initialize HubSpot client
      */
     private function init_hubspot_client() {
-        if ( class_exists( 'HubSpot\Factory' ) ) {
-            try {
-                $this->hubspot_client = HubSpot\Factory::createWithAccessToken( $this->settings['api_token'] );
-            } catch ( Exception $e ) {
-                $this->log_error( 'Failed to initialize HubSpot client: ' . $e->getMessage() );
-            }
+        if ( ! class_exists( 'HubSpot\Factory' ) ) {
+            $this->log_error( 'HubSpot SDK not available: HubSpot\Factory class not found. Please ensure vendor/autoload.php is loaded and HubSpot SDK is installed.' );
+            return;
+        }
+        
+        if ( empty( $this->settings['api_token'] ) ) {
+            $this->log_error( 'Cannot initialize HubSpot client: API token is empty' );
+            return;
+        }
+        
+        try {
+            $this->hubspot_client = HubSpot\Factory::createWithAccessToken( $this->settings['api_token'] );
+            $this->log_debug( 'HubSpot client initialized successfully' );
+        } catch ( Exception $e ) {
+            $this->log_error( 'Failed to initialize HubSpot client: ' . $e->getMessage() );
         }
     }
     
@@ -376,6 +386,11 @@ class HubSpot_Sync_Milli {
      * Handle order processed
      */
     public function on_order_processed( $order_id, $posted_data, $order ) {
+        // Ensure HubSpot client is initialized if not already
+        if ( empty( $this->hubspot_client ) && ! empty( $this->settings['api_token'] ) ) {
+            $this->init_hubspot_client();
+        }
+        
         if ( ! $this->should_sync() ) {
             return;
         }
@@ -387,13 +402,20 @@ class HubSpot_Sync_Milli {
      * Handle order status change
      */
     public function on_order_status_changed( $order_id, $old_status, $new_status, $order ) {
+        // Ensure HubSpot client is initialized if not already
+        if ( empty( $this->hubspot_client ) && ! empty( $this->settings['api_token'] ) ) {
+            $this->init_hubspot_client();
+        }
+        
         if ( ! $this->should_sync() ) {
+            $this->log_debug( "Order {$order_id} status changed to {$new_status} but sync skipped. API token: " . ( ! empty( $this->settings['api_token'] ) ? 'set' : 'not set' ) . ", HubSpot client: " . ( ! empty( $this->hubspot_client ) ? 'initialized' : 'not initialized' ) );
             return;
         }
         
         $sync_statuses = $this->settings['sync_on_status_change'] ?? array( 'processing', 'completed', 'pending-payment', 'on-hold' );
         
         if ( in_array( $new_status, $sync_statuses, true ) ) {
+            $this->log_debug( "Order {$order_id} status changed to {$new_status}. Scheduling sync." );
             $this->schedule_sync( $order_id, 'status_change' );
         }
     }
@@ -462,6 +484,11 @@ class HubSpot_Sync_Milli {
      * Manual sync devices for an order
      */
     public function manual_sync_devices( $order ) {
+        // Ensure HubSpot client is initialized if not already
+        if ( empty( $this->hubspot_client ) && ! empty( $this->settings['api_token'] ) ) {
+            $this->init_hubspot_client();
+        }
+        
         if ( ! $this->should_sync() ) {
             return;
         }
@@ -490,6 +517,254 @@ class HubSpot_Sync_Milli {
             $this->log_error( "Manual device sync failed for order {$order_id}: " . ( $result['message'] ?? 'Unknown error' ) );
         }
     }
+
+    /**
+     * Handle one-time cleanup request for duplicate serial numbers.
+     */
+    public function handle_cleanup_serial_duplicates() {
+        if ( ! current_user_can( 'manage_woocommerce' ) && ! current_user_can( 'manage_options' ) ) {
+            wp_die( esc_html__( 'Insufficient permissions to run serial cleanup.', 'hubspot-sync-milli' ) );
+        }
+
+        check_admin_referer( 'hubspot_sync_milli_cleanup_serial_duplicates' );
+
+        $dry_run = isset( $_GET['dry_run'] ) && $_GET['dry_run'] === '1';
+        $page = isset( $_GET['cleanup_page'] ) ? max( 1, absint( $_GET['cleanup_page'] ) ) : 1;
+
+        $result = $this->cleanup_duplicate_serial_numbers( $dry_run, $page );
+
+        $redirect_url = add_query_arg(
+            array(
+                'page' => 'hubspot-sync-milli',
+                'tab' => 'advanced',
+                'serial_cleanup' => 'done',
+                'serial_cleanup_mode' => $dry_run ? 'dry-run' : 'apply',
+                'serial_cleanup_has_more' => ! empty( $result['has_more'] ) ? '1' : '0',
+                'serial_cleanup_next_page' => (int) ( $result['next_page'] ?? 1 ),
+                'orders_scanned' => (int) $result['orders_scanned'],
+                'orders_updated' => (int) $result['orders_updated'],
+                'items_updated' => (int) $result['items_updated'],
+                'duplicates_removed' => (int) $result['duplicates_removed'],
+                'first_updated_order_number' => (string) ( $result['first_updated_order_number'] ?? '' ),
+                'first_updated_order_date' => (string) ( $result['first_updated_order_date'] ?? '' ),
+                'last_updated_order_number' => (string) ( $result['last_updated_order_number'] ?? '' ),
+                'last_updated_order_date' => (string) ( $result['last_updated_order_date'] ?? '' ),
+            ),
+            admin_url( 'admin.php' )
+        );
+
+        wp_safe_redirect( $redirect_url );
+        exit;
+    }
+
+    /**
+     * One-time cleanup to remove duplicate serial numbers from historical orders.
+     *
+     * @param bool $dry_run When true, calculate changes without saving.
+     * @param int  $start_page Results page to begin processing from.
+    * @return array
+     */
+    private function cleanup_duplicate_serial_numbers( $dry_run = false, $start_page = 1 ) {
+        $orders_scanned = 0;
+        $orders_updated = 0;
+        $items_updated = 0;
+        $duplicates_removed = 0;
+        $first_updated_order_number = '';
+        $first_updated_order_date = '';
+        $last_updated_order_number = '';
+        $last_updated_order_date = '';
+        $page = max( 1, (int) $start_page );
+        $limit = (int) apply_filters( 'hubspot_sync_milli_cleanup_page_size', 10 );
+        $max_orders_per_run = (int) apply_filters( 'hubspot_sync_milli_cleanup_max_orders_per_run', 40 );
+        if ( $limit < 1 ) {
+            $limit = 1;
+        }
+        if ( $max_orders_per_run < 1 ) {
+            $max_orders_per_run = 1;
+        }
+        $processed_this_run = 0;
+        $has_more = false;
+        $hit_run_limit = false;
+
+        while ( $processed_this_run < $max_orders_per_run ) {
+            $order_ids = wc_get_orders(
+                array(
+                    'type' => 'shop_order',
+                    'limit' => $limit,
+                    'paged' => $page,
+                    'orderby' => 'ID',
+                    'order' => 'DESC',
+                    // Do not restrict by order-level serial meta.
+                    // Some affected orders only have duplicate item meta values.
+                    'return' => 'ids',
+                )
+            );
+
+            if ( empty( $order_ids ) ) {
+                break;
+            }
+
+            foreach ( $order_ids as $order_id ) {
+                if ( $processed_this_run >= $max_orders_per_run ) {
+                    $has_more = true;
+                    $hit_run_limit = true;
+                    break;
+                }
+
+                $order = wc_get_order( $order_id );
+                if ( ! $order || ! is_a( $order, 'WC_Order' ) ) {
+                    continue;
+                }
+
+                $orders_scanned++;
+                $processed_this_run++;
+                $order_changed = false;
+                $order_had_updates = false;
+
+                $existing_serials_raw = (string) $order->get_meta( 'serial_numbers', true );
+                $existing_serials = $this->normalize_serial_list( $existing_serials_raw );
+                $unique_serials = array_values( array_unique( $existing_serials ) );
+
+                if ( count( $existing_serials ) > count( $unique_serials ) ) {
+                    $duplicates_removed += count( $existing_serials ) - count( $unique_serials );
+                }
+
+                $normalized_serials_value = empty( $unique_serials ) ? 'N/A' : implode( ',', $unique_serials );
+                if ( $normalized_serials_value !== $existing_serials_raw ) {
+                    if ( ! $dry_run ) {
+                        $order->update_meta_data( 'serial_numbers', $normalized_serials_value );
+                    }
+                    $order_changed = true;
+                    $order_had_updates = true;
+                }
+
+                foreach ( $order->get_items() as $item ) {
+                    $item_serial_meta_values = $item->get_meta( 'Serial number', false );
+                    $current_item_serials = $this->normalize_serial_list( $item_serial_meta_values );
+
+                    if ( empty( $current_item_serials ) ) {
+                        continue;
+                    }
+
+                    $unique_item_serials = array_values( array_unique( $current_item_serials ) );
+
+                    if ( count( $current_item_serials ) <= count( $unique_item_serials ) ) {
+                        continue;
+                    }
+
+                    $duplicates_removed += count( $current_item_serials ) - count( $unique_item_serials );
+
+                    if ( ! $dry_run ) {
+                        $item->delete_meta_data( 'Serial number' );
+                        foreach ( $unique_item_serials as $serial_value ) {
+                            $item->add_meta_data( 'Serial number', $serial_value );
+                        }
+                        $item->save();
+                    }
+
+                    $items_updated++;
+                    $order_had_updates = true;
+                }
+
+                if ( $order_had_updates ) {
+                    $order_number = (string) $order->get_order_number();
+                    $order_date = $order->get_date_created();
+                    $order_date_string = $order_date ? $order_date->date_i18n( 'Y-m-d H:i:s' ) : '';
+
+                    if ( $first_updated_order_number === '' ) {
+                        $first_updated_order_number = $order_number;
+                        $first_updated_order_date = $order_date_string;
+                    }
+
+                    $last_updated_order_number = $order_number;
+                    $last_updated_order_date = $order_date_string;
+                    $orders_updated++;
+                }
+
+                if ( $order_changed ) {
+                    if ( ! $dry_run ) {
+                        $order->save();
+                    }
+                }
+
+                unset( $order );
+            }
+
+            if ( count( $order_ids ) < $limit ) {
+                break;
+            }
+
+            $page++;
+            unset( $order_ids );
+
+            if ( function_exists( 'gc_collect_cycles' ) ) {
+                gc_collect_cycles();
+            }
+        }
+
+        // If we stopped because this run reached its safety cap,
+        // continuation is required even if the last processed page was full.
+        if ( $processed_this_run >= $max_orders_per_run ) {
+            $has_more = true;
+            $hit_run_limit = true;
+        }
+
+        if ( $hit_run_limit ) {
+            $this->log_debug( sprintf( 'Serial cleanup paused after safety limit (%d orders) at page %d.', $max_orders_per_run, $page ) );
+        }
+
+        $next_page = $page;
+
+        if ( $dry_run ) {
+            $this->log_debug( sprintf( 'Serial cleanup dry run complete. Orders scanned: %d, Orders that would be updated: %d, Items that would be updated: %d, Duplicates that would be removed: %d, Has more: %s, Next page: %d', $orders_scanned, $orders_updated, $items_updated, $duplicates_removed, $has_more ? 'yes' : 'no', $next_page ) );
+        } else {
+            $this->log_debug( sprintf( 'Serial cleanup complete. Orders scanned: %d, Orders updated: %d, Items updated: %d, Duplicates removed: %d, Has more: %s, Next page: %d', $orders_scanned, $orders_updated, $items_updated, $duplicates_removed, $has_more ? 'yes' : 'no', $next_page ) );
+        }
+
+        return array(
+            'orders_scanned' => $orders_scanned,
+            'orders_updated' => $orders_updated,
+            'items_updated' => $items_updated,
+            'duplicates_removed' => $duplicates_removed,
+            'first_updated_order_number' => $first_updated_order_number,
+            'first_updated_order_date' => $first_updated_order_date,
+            'last_updated_order_number' => $last_updated_order_number,
+            'last_updated_order_date' => $last_updated_order_date,
+            'has_more' => $has_more,
+            'next_page' => $next_page,
+        );
+    }
+
+    /**
+     * Normalize any serial representation into a clean serial array.
+     *
+     * @param mixed $serial_value Raw serial data.
+     * @return array
+     */
+    private function normalize_serial_list( $serial_value ) {
+        $raw_values = array();
+
+        if ( is_array( $serial_value ) ) {
+            foreach ( $serial_value as $value ) {
+                $raw_values[] = $this->normalize_meta_serial_value( $value );
+            }
+        } else {
+            $raw_values[] = $this->normalize_meta_serial_value( $serial_value );
+        }
+
+        $serials = array();
+        foreach ( $raw_values as $raw_value ) {
+            foreach ( explode( ',', (string) $raw_value ) as $serial ) {
+                $serial = trim( $serial );
+                if ( $serial === '' || strtoupper( $serial ) === 'N/A' ) {
+                    continue;
+                }
+                $serials[] = $serial;
+            }
+        }
+
+        return $serials;
+    }
     
     /**
      * Schedule sync
@@ -504,11 +779,18 @@ class HubSpot_Sync_Milli {
      * Process sync
      */
     public function process_sync( $order_id, $trigger = 'manual' ) {
+        // Ensure HubSpot client is initialized if not already
+        if ( empty( $this->hubspot_client ) && ! empty( $this->settings['api_token'] ) ) {
+            $this->init_hubspot_client();
+        }
+        
         if ( ! $this->should_sync() ) {
+            $this->log_debug( "Sync for order {$order_id} skipped (trigger: {$trigger}). API token: " . ( ! empty( $this->settings['api_token'] ) ? 'set' : 'not set' ) . ", HubSpot client: " . ( ! empty( $this->hubspot_client ) ? 'initialized' : 'not initialized' ) );
             return;
         }
         
         if ( ! class_exists( 'HubSpot_Sync_Milli_Sync_Manager' ) ) {
+            $this->log_error( "Sync manager class not found" );
             return;
         }
         
@@ -694,7 +976,13 @@ class HubSpot_Sync_Milli {
      * This hook allows external systems to add serial numbers to orders
      */
     public function process_single_serial_number( $order_id, $serial_number ) {
+        // Ensure HubSpot client is initialized if not already
+        if ( empty( $this->hubspot_client ) && ! empty( $this->settings['api_token'] ) ) {
+            $this->init_hubspot_client();
+        }
+        
         if ( ! $this->should_sync() ) {
+            $this->log_debug( "Serial number processing skipped for {$serial_number} on order {$order_id}. HubSpot sync disabled." );
             return;
         }
         
@@ -705,6 +993,7 @@ class HubSpot_Sync_Milli {
         $result = $sync_manager->update_serial_number( $order_id, $serial_number );
         
         if ( $result ) {
+            $this->mark_serial_number_processed( $order_id, $serial_number );
             $this->log_debug( "Successfully processed serial number {$serial_number} for order {$order_id}" );
         } else {
             $this->log_error( "Failed to process serial number {$serial_number} for order {$order_id}" );
@@ -814,10 +1103,16 @@ class HubSpot_Sync_Milli {
                 continue;
             }
 
+            if ( $this->is_serial_number_processed( $order_id, $serial_number ) ) {
+                $this->log_debug( "Serial number {$serial_number} already marked as processed for order {$order_id}" );
+                continue;
+            }
+
             // Check if this serial number was already processed
             $existing_devices = $order->get_meta( '_hubspot_device_ids', true );
             if ( is_array( $existing_devices ) && in_array( $serial_number, array_keys( $existing_devices ), true ) ) {
                 $this->log_debug( "Serial number {$serial_number} already processed for order {$order_id}" );
+                $this->mark_serial_number_processed( $order_id, $serial_number );
                 continue;
             }
 
@@ -826,6 +1121,110 @@ class HubSpot_Sync_Milli {
             // Trigger the existing device creation system
             do_action( 'hubspot_sync_milli_process_serial_number', $order_id, $serial_number );
         }
+    }
+
+    /**
+     * Get serial numbers already processed for HubSpot device creation.
+     *
+     * @param int $order_id WooCommerce order ID.
+     * @return array
+     */
+    private function get_processed_serial_numbers( $order_id ) {
+        $order = wc_get_order( $order_id );
+        if ( ! $order || ! is_a( $order, 'WC_Order' ) ) {
+            return array();
+        }
+
+        $processed = $order->get_meta( '_hubspot_processed_serial_numbers', true );
+
+        if ( empty( $processed ) ) {
+            return array();
+        }
+
+        if ( is_string( $processed ) ) {
+            $processed = array_filter( array_map( 'trim', explode( ',', $processed ) ) );
+        }
+
+        if ( ! is_array( $processed ) ) {
+            return array();
+        }
+
+        $normalized = array_values( array_filter( array_map( array( $this, 'normalize_meta_serial_value' ), $processed ), 'strlen' ) );
+
+        return array_values( array_unique( $normalized ) );
+    }
+
+    /**
+     * Check whether an order/serial pair has already been processed.
+     *
+     * @param int $order_id WooCommerce order ID.
+     * @param string $serial_number Serial number.
+     * @return bool
+     */
+    private function is_serial_number_processed( $order_id, $serial_number ) {
+        $serial_number = (string) $serial_number;
+        if ( $serial_number === '' ) {
+            return true;
+        }
+
+        $processed_serials = $this->get_processed_serial_numbers( $order_id );
+        return in_array( $serial_number, $processed_serials, true );
+    }
+
+    /**
+     * Mark an order/serial pair as processed.
+     *
+     * @param int $order_id WooCommerce order ID.
+     * @param string $serial_number Serial number.
+     */
+    private function mark_serial_number_processed( $order_id, $serial_number ) {
+        $serial_number = (string) $serial_number;
+        if ( $serial_number === '' || $serial_number === 'N/A' ) {
+            return;
+        }
+
+        $order = wc_get_order( $order_id );
+        if ( ! $order || ! is_a( $order, 'WC_Order' ) ) {
+            return;
+        }
+
+        $processed_serials = $this->get_processed_serial_numbers( $order_id );
+        if ( in_array( $serial_number, $processed_serials, true ) ) {
+            return;
+        }
+
+        $processed_serials[] = $serial_number;
+        $order->update_meta_data( '_hubspot_processed_serial_numbers', array_values( $processed_serials ) );
+        $order->save();
+    }
+
+    /**
+     * Normalize WooCommerce meta values to a serial string.
+     *
+     * @param mixed $meta_value Raw meta value.
+     * @return string
+     */
+    private function normalize_meta_serial_value( $meta_value ) {
+        if ( is_object( $meta_value ) ) {
+            if ( method_exists( $meta_value, 'get_data' ) ) {
+                $data = $meta_value->get_data();
+                if ( is_array( $data ) && isset( $data['value'] ) ) {
+                    return (string) $data['value'];
+                }
+            }
+
+            if ( isset( $meta_value->value ) ) {
+                return (string) $meta_value->value;
+            }
+
+            return '';
+        }
+
+        if ( is_array( $meta_value ) ) {
+            return '';
+        }
+
+        return (string) $meta_value;
     }
     
     /**
