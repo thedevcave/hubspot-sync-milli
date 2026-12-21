@@ -109,7 +109,7 @@ class HubSpot_Sync_Milli_Admin_Settings {
         <table class="form-table">
             <tr>
                 <th scope="row">
-                    <label for="api_token"><?php esc_html_e( 'HubSpot API Token', 'hubspot-sync-milli' ); ?></label>
+                    <label for="api_token"><?php esc_html_e( 'HubSpot Service Key', 'hubspot-sync-milli' ); ?></label>
                 </th>
                 <td>
                     <input type="password" 
@@ -119,8 +119,8 @@ class HubSpot_Sync_Milli_Admin_Settings {
                            class="regular-text" 
                            autocomplete="new-password" />
                     <p class="description">
-                        <?php esc_html_e( 'Enter your HubSpot private app access token.', 'hubspot-sync-milli' ); ?>
-                        <a href="https://developers.hubspot.com/docs/api/private-apps" target="_blank"><?php esc_html_e( 'Learn how to create one.', 'hubspot-sync-milli' ); ?></a>
+                        <?php esc_html_e( 'Create one in HubSpot under Settings > Integrations > Service Keys, with the scopes listed in the plugin README. A legacy private app access token also still works here.', 'hubspot-sync-milli' ); ?>
+                        <a href="https://developers.hubspot.com/changelog/service-keys" target="_blank" rel="noopener noreferrer"><?php esc_html_e( 'About Service Keys', 'hubspot-sync-milli' ); ?></a>
                     </p>
                     <button type="button" id="test-connection" class="button" <?php echo empty( $this->settings['api_token'] ) ? 'disabled' : ''; ?>>
                         <?php esc_html_e( 'Test Connection', 'hubspot-sync-milli' ); ?>

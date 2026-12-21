@@ -38,29 +38,42 @@ class HubSpot_Sync_Milli_Serial_Number_Manager {
         
         error_log( "[HubSpot Sync - Milli] DEBUG: Adding serial number {$serial_number} to order {$order_id}" );
         
-        // Process order items to find matching product
+        // Find the item for this serial: by default the order's device items
+        // (matched by exact SKU), filled up to each item's quantity.
         $item_found = false;
-        foreach ( $order->get_items() as $item_id => $item ) {
-            $item_product_name = $item->get_name();
-            
-            // Check if this item matches the target product
-            if ( stripos( $item_product_name, $product_name ) !== false ) {
-                $existing_item_serials = $item->get_meta( 'Serial number', false );
-                $existing_item_serials = is_array( $existing_item_serials )
-                    ? array_values( array_filter( array_map( array( __CLASS__, 'normalize_meta_serial_value' ), $existing_item_serials ), 'strlen' ) )
-                    : array();
+        $use_device_matching = ( 'Milli Vaginal Dilator' === $product_name );
 
-                if ( in_array( (string) $serial_number, $existing_item_serials, true ) ) {
-                    error_log( "[HubSpot Sync - Milli] DEBUG: Serial number {$serial_number} already present on item {$item_id}" );
-                    $item_found = true;
-                    break;
-                }
+        $existing_item = $use_device_matching
+            ? HubSpot_Sync_Milli_Order_Types::find_item_with_serial( $order, $serial_number )
+            : null;
 
-                // Add serial number to item meta
+        if ( $existing_item ) {
+            error_log( "[HubSpot Sync - Milli] DEBUG: Serial number {$serial_number} already present on item {$existing_item->get_id()}" );
+            $item_found = true;
+        } elseif ( $use_device_matching ) {
+            $item = HubSpot_Sync_Milli_Order_Types::get_next_device_item( $order );
+            if ( $item ) {
                 $item->add_meta_data( 'Serial number', $serial_number );
                 $item->save();
-                
-                error_log( "[HubSpot Sync - Milli] DEBUG: Added serial number {$serial_number} to item {$item_id}" );
+
+                error_log( "[HubSpot Sync - Milli] DEBUG: Added serial number {$serial_number} to item {$item->get_id()}" );
+                $item_found = true;
+            }
+        } else {
+            foreach ( $order->get_items() as $item_id => $item ) {
+                // Check if this item matches the target product
+                if ( stripos( $item->get_name(), $product_name ) === false ) {
+                    continue;
+                }
+
+                $existing_item_serials = HubSpot_Sync_Milli_Order_Types::get_item_serials( $item );
+
+                if ( ! in_array( (string) $serial_number, $existing_item_serials, true ) ) {
+                    $item->add_meta_data( 'Serial number', $serial_number );
+                    $item->save();
+                    error_log( "[HubSpot Sync - Milli] DEBUG: Added serial number {$serial_number} to item {$item_id}" );
+                }
+
                 $item_found = true;
                 break;
             }

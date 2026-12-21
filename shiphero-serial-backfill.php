@@ -415,11 +415,9 @@ function hubspot_sync_milli_sku_matches( $product_sku, $csv_sku ) {
         return false;
     }
 
-    if ( $product_norm === $csv_norm ) {
-        return true;
-    }
-
-    return ( 0 === strpos( $product_norm, $csv_norm ) ) || ( 0 === strpos( $csv_norm, $product_norm ) );
+    // Exact match only: prefix matching would treat FG0330_ as FG0330_D,
+    // FG0330_Clinics and FG0330_Clinics-VA, which are different products.
+    return $product_norm === $csv_norm;
 }
 
 function hubspot_sync_milli_sku_debug( $product_sku, $csv_sku ) {
@@ -448,7 +446,7 @@ function hubspot_sync_milli_sku_debug( $product_sku, $csv_sku ) {
     }
 
     if ( 0 === strpos( $product_norm, $csv_norm ) || 0 === strpos( $csv_norm, $product_norm ) ) {
-        return 'shared base prefix: ' . $product_norm . ' vs ' . $csv_norm;
+        return 'no match (shared prefix only): ' . $product_norm . ' vs ' . $csv_norm;
     }
 
     return $product_sku . ' vs ' . $csv_sku . ' | normalized: ' . $product_norm . ' vs ' . $csv_norm;

@@ -14,7 +14,7 @@ title: Documentation
 - **[Updates & Installation](UPDATES.md)** - How automatic updates work from GitHub
 
 ### ⚙️ Configuration Guides  
-- **[HubSpot Setup](HUBSPOT-SETUP.md)** - Configure HubSpot private app and API connections
+- **[HubSpot Setup](HUBSPOT-SETUP.md)** - Create the HubSpot Service Key and required properties
 - **[Checkout Fields](CHECKOUT_FIELDS.md)** - Switch between full and simplified checkout implementations
 
 ### 🛒 Core Features

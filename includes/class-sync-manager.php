@@ -159,6 +159,11 @@ class HubSpot_Sync_Milli_Sync_Manager {
             if ( ! empty( $this->settings['owner_id'] ) ) {
                 $contact_data['hubspot_owner_id'] = $this->settings['owner_id'];
             }
+
+            // Flag demo unit buyers. Only ever set to true, never cleared.
+            if ( HubSpot_Sync_Milli_Order_Types::order_has_demo_unit( $order ) ) {
+                $contact_data['purchased_demo_unit'] = 'true';
+            }
             
             // Filter out empty values
             $contact_data = array_filter( $contact_data, function( $value ) {
@@ -255,6 +260,9 @@ class HubSpot_Sync_Milli_Sync_Manager {
                 $deal_data['discount_amount'] = $coupon_amount;
             }
             
+            // Deal Type and VA Station ID
+            $deal_data = array_merge( $deal_data, $this->get_order_type_deal_properties( $order ) );
+
             // Add shipping information
             $deal_data = array_merge( $deal_data, array(
                 'shipping_first_name' => $order->get_shipping_first_name() ?: $order->get_billing_first_name(),
@@ -309,13 +317,20 @@ class HubSpot_Sync_Milli_Sync_Manager {
                 // Store deal ID in order meta
                 $order->update_meta_data( 'hubspot_deal_id', $deal->getId() );
                 $order->save();
+
+                // Line items and company association are added with their own
+                // API calls: deal updates don't apply associations.
+                $line_items_result = $this->sync_order_line_items( $order, $deal->getId() );
+                $company_result    = $this->sync_order_company( $order, $deal->getId() );
                 
                 return array(
                     'success' => true,
                     'message' => $deal_id ? 'Deal updated' : 'Deal created',
                     'deal_id' => $deal->getId(),
                     'unique_cart_id' => $abandoned_cart_hash ?? $unique_cart_id ?? '',
-                    'data' => $deal_data
+                    'data' => $deal_data,
+                    'line_items' => $line_items_result,
+                    'company' => $company_result
                 );
             } else {
                 return array(
@@ -637,6 +652,450 @@ class HubSpot_Sync_Milli_Sync_Manager {
     }
     
     /**
+     * Deal properties that depend on what was ordered.
+     *
+     * @param WC_Order $order
+     * @return array
+     */
+    private function get_order_type_deal_properties( $order ) {
+        $properties = array(
+            'dealtype' => HubSpot_Sync_Milli_Order_Types::get_order_deal_type( $order ),
+        );
+
+        $station_id = HubSpot_Sync_Milli_Order_Types::get_order_station_id( $order );
+        if ( '' !== $station_id ) {
+            $properties['va_station_id'] = $station_id;
+        }
+
+        return $properties;
+    }
+
+    /**
+     * Get the order's items as plain rows (no API calls).
+     *
+     * @param WC_Order $order
+     * @return array
+     */
+    private function get_order_line_item_rows( $order ) {
+        $rows = array();
+
+        foreach ( $order->get_items() as $item ) {
+            $quantity = (int) $item->get_quantity();
+            if ( $quantity <= 0 ) {
+                continue;
+            }
+
+            $rows[] = array(
+                'sku'      => HubSpot_Sync_Milli_Order_Types::get_item_sku( $item ),
+                'name'     => $item->get_name(),
+                'quantity' => $quantity,
+                'subtotal' => (float) $item->get_subtotal(),
+                'total'    => (float) $item->get_total(),
+            );
+        }
+
+        return $rows;
+    }
+
+    /**
+     * Get the cart's items as plain rows (no API calls).
+     *
+     * @param array $cart_items WC()->cart->get_cart() contents.
+     * @return array
+     */
+    private function get_cart_line_item_rows( $cart_items ) {
+        $rows = array();
+
+        foreach ( (array) $cart_items as $cart_item ) {
+            if ( ! isset( $cart_item['data'] ) || ! is_a( $cart_item['data'], 'WC_Product' ) ) {
+                continue;
+            }
+
+            $quantity = (int) ( $cart_item['quantity'] ?? 0 );
+            if ( $quantity <= 0 ) {
+                continue;
+            }
+
+            $rows[] = array(
+                'sku'      => trim( (string) $cart_item['data']->get_sku() ),
+                'name'     => $cart_item['data']->get_name(),
+                'quantity' => $quantity,
+                'subtotal' => (float) ( $cart_item['line_subtotal'] ?? 0 ),
+                'total'    => (float) ( $cart_item['line_total'] ?? 0 ),
+            );
+        }
+
+        return $rows;
+    }
+
+    /**
+     * Turn item rows into HubSpot line items (looks up products by SKU).
+     *
+     * @param array $rows
+     * @return array
+     */
+    private function build_line_items( $rows ) {
+        $line_items = array();
+
+        foreach ( $rows as $row ) {
+            $line_items[] = $this->build_line_item( $row['sku'], $row['name'], $row['quantity'], $row['subtotal'], $row['total'] );
+        }
+
+        return $line_items;
+    }
+
+    /**
+     * Build one line item: linked to the HubSpot product with the same SKU,
+     * priced at what the customer paid (unit price plus per-unit discount).
+     *
+     * @return array
+     */
+    private function build_line_item( $sku, $name, $quantity, $subtotal, $total ) {
+        $unit_price = round( $subtotal / $quantity, 2 );
+        $discount   = round( ( $subtotal - $total ) / $quantity, 2 );
+
+        $properties = array(
+            'quantity' => (string) $quantity,
+            'price'    => (string) $unit_price,
+            'name'     => sanitize_text_field( $name ),
+        );
+
+        if ( $discount > 0 ) {
+            $properties['discount'] = (string) $discount;
+        }
+
+        $product_id = $this->api->get_product_id_by_sku( $sku );
+        if ( '' !== $product_id ) {
+            $properties['hs_product_id'] = $product_id;
+        } elseif ( '' !== $sku ) {
+            $properties['hs_sku'] = $sku;
+        }
+
+        return array(
+            'sku'        => $sku,
+            'linked'     => '' !== $product_id,
+            'properties' => $properties,
+        );
+    }
+
+    /**
+     * Replace a deal's line items with the given ones.
+     *
+     * @param string $deal_id
+     * @param array  $line_items From build_line_item().
+     * @return array [ 'created' => int, 'unlinked' => string[] SKUs/names with no HubSpot product ]
+     */
+    private function replace_deal_line_items( $deal_id, $line_items ) {
+        $existing = $this->api->get_associations( 'deals', $deal_id, 'line_items' );
+
+        foreach ( (array) $existing as $association ) {
+            $this->api->delete_line_item( $association['id'] );
+        }
+
+        $created  = 0;
+        $unlinked = array();
+
+        foreach ( $line_items as $line_item ) {
+            if ( $this->api->create_deal_line_item( $line_item['properties'], $deal_id ) ) {
+                $created++;
+            }
+
+            if ( ! $line_item['linked'] ) {
+                $unlinked[] = '' !== $line_item['sku'] ? $line_item['sku'] : $line_item['properties']['name'];
+            }
+        }
+
+        return array(
+            'created'  => $created,
+            'unlinked' => $unlinked,
+        );
+    }
+
+    /**
+     * Sync an order's line items to its deal.
+     *
+     * Skipped when nothing changed since the last sync, so status changes
+     * don't delete and recreate the same line items.
+     *
+     * @param WC_Order $order
+     * @param string   $deal_id
+     * @return array
+     */
+    private function sync_order_line_items( $order, $deal_id ) {
+        try {
+            $rows      = $this->get_order_line_item_rows( $order );
+            $signature = md5( $deal_id . wp_json_encode( $rows ) );
+
+            if ( $order->get_meta( '_hubspot_line_items_signature', true ) === $signature ) {
+                return array( 'success' => true, 'message' => 'Line items unchanged' );
+            }
+
+            $line_items = $this->build_line_items( $rows );
+            $result = $this->replace_deal_line_items( $deal_id, $line_items );
+
+            if ( $result['created'] === count( $line_items ) ) {
+                $order->update_meta_data( '_hubspot_line_items_signature', $signature );
+                $order->save();
+            }
+
+            if ( ! empty( $result['unlinked'] ) ) {
+                $this->add_order_note_once(
+                    $order,
+                    'line_items_unlinked',
+                    sprintf(
+                        /* translators: %s: comma-separated SKUs */
+                        __( 'HubSpot: no HubSpot product found for SKU(s) %s. The line items were added to the deal without a product link.', 'hubspot-sync-milli' ),
+                        implode( ', ', array_unique( $result['unlinked'] ) )
+                    )
+                );
+            }
+
+            $this->log_debug( "Synced {$result['created']} of " . count( $line_items ) . " line items for order {$order->get_id()} to deal {$deal_id}" );
+
+            return array(
+                'success' => $result['created'] === count( $line_items ),
+                'message' => sprintf( 'Created %d of %d line items', $result['created'], count( $line_items ) ),
+            );
+
+        } catch ( Exception $e ) {
+            $this->log_error( "Line item sync failed for order {$order->get_id()}: " . $e->getMessage() );
+            return array( 'success' => false, 'message' => $e->getMessage() );
+        }
+    }
+
+    /**
+     * Sync a cart's line items to its abandoned cart deal, only when the cart changed.
+     *
+     * @param array  $cart_data
+     * @param string $deal_id
+     */
+    private function sync_cart_line_items( $cart_data, $deal_id ) {
+        try {
+            $rows      = $this->get_cart_line_item_rows( $cart_data['cart_items'] ?? array() );
+            $signature = md5( $deal_id . wp_json_encode( $rows ) );
+            $session   = function_exists( 'WC' ) && WC()->session ? WC()->session : null;
+
+            if ( $session && $session->get( 'hubspot_line_items_signature' ) === $signature ) {
+                return;
+            }
+
+            $line_items = $this->build_line_items( $rows );
+            $result = $this->replace_deal_line_items( $deal_id, $line_items );
+
+            if ( $session && $result['created'] === count( $line_items ) ) {
+                $session->set( 'hubspot_line_items_signature', $signature );
+            }
+
+        } catch ( Exception $e ) {
+            $this->log_error( "Cart line item sync failed for deal {$deal_id}: " . $e->getMessage() );
+        }
+    }
+
+    /**
+     * Associate the deal with the order's company.
+     *
+     * - Orders with a VA Station ID: the company whose `station` matches it.
+     * - HCP Drop-Ship and Demo Unit orders: the contact's company (by email domain).
+     * - eCommerce orders: no company.
+     *
+     * The company is saved as `associated_company_id` so devices are linked to it too.
+     *
+     * @param WC_Order $order
+     * @param string   $deal_id
+     * @return array|null
+     */
+    private function sync_order_company( $order, $deal_id ) {
+        try {
+            $station_id = HubSpot_Sync_Milli_Order_Types::get_order_station_id( $order );
+            $deal_type  = HubSpot_Sync_Milli_Order_Types::get_order_deal_type( $order );
+
+            if ( '' !== $station_id ) {
+                $company_id = $this->find_station_company( $order, $station_id );
+            } elseif ( in_array( $deal_type, array( HubSpot_Sync_Milli_Order_Types::DEAL_TYPE_HCP, HubSpot_Sync_Milli_Order_Types::DEAL_TYPE_DEMO ), true ) ) {
+                $company_id = $this->find_contact_company( $order );
+            } elseif ( HubSpot_Sync_Milli_Order_Types::DEAL_TYPE_VA === $deal_type ) {
+                // VA order without a Station ID (e.g. placed by an admin in wp-admin).
+                $this->add_order_note_once(
+                    $order,
+                    'station_missing',
+                    __( 'HubSpot: this VA order has no Station ID, so the deal was not associated with a company. Add the Station ID on this order and run "Sync to HubSpot".', 'hubspot-sync-milli' )
+                );
+                return array( 'success' => false, 'message' => 'VA order without Station ID' );
+            } else {
+                return null; // eCommerce orders aren't associated with a company.
+            }
+
+            if ( ! $company_id ) {
+                return array( 'success' => false, 'message' => 'No company found' );
+            }
+
+            $previous_company_id = (string) $order->get_meta( '_hubspot_deal_company_id', true );
+            $previous_deal_id    = (string) $order->get_meta( '_hubspot_deal_company_deal_id', true );
+
+            if ( $previous_company_id === $company_id && $previous_deal_id === (string) $deal_id ) {
+                $associated = true;
+            } else {
+                // The Station ID was changed: unlink the old company first.
+                if ( $previous_company_id && $previous_deal_id === (string) $deal_id ) {
+                    $this->api->remove_association( 'deals', $deal_id, 'companies', $previous_company_id );
+                }
+
+                $associated = $this->api->associate( 'deals', $deal_id, 'companies', $company_id, HubSpot_Sync_Milli_HubSpot_API::ASSOC_DEAL_TO_COMPANY_PRIMARY );
+
+                if ( $associated ) {
+                    $order->update_meta_data( '_hubspot_deal_company_id', $company_id );
+                    $order->update_meta_data( '_hubspot_deal_company_deal_id', (string) $deal_id );
+                }
+            }
+
+            $order->update_meta_data( 'associated_company_id', $company_id );
+            $order->save();
+
+            if ( HubSpot_Sync_Milli_Order_Types::order_has_demo_unit( $order ) ) {
+                $this->api->update_company( $company_id, array( 'purchased_demo_unit' => 'true' ) );
+            }
+
+            $this->log_debug( "Order {$order->get_id()} deal {$deal_id} company {$company_id}: " . ( $associated ? 'associated' : 'association failed' ) );
+
+            return array(
+                'success'    => (bool) $associated,
+                'company_id' => $company_id,
+            );
+
+        } catch ( Exception $e ) {
+            $this->log_error( "Company association failed for order {$order->get_id()}: " . $e->getMessage() );
+            return array( 'success' => false, 'message' => $e->getMessage() );
+        }
+    }
+
+    /**
+     * Find the company whose `station` property matches the Station ID.
+     *
+     * @param WC_Order $order
+     * @param string   $station_id
+     * @return string|null Company ID.
+     */
+    private function find_station_company( $order, $station_id ) {
+        $company_ids = $this->api->search_company_ids_by_property( 'station', $station_id );
+
+        if ( null === $company_ids ) {
+            // API error: don't add a "not found" note, the next sync will retry.
+            return null;
+        }
+
+        if ( empty( $company_ids ) ) {
+            $this->add_order_note_once(
+                $order,
+                'station_not_found_' . $station_id,
+                sprintf(
+                    /* translators: %s: VA Station ID */
+                    __( 'HubSpot: no company found with Station %s. The deal was synced without a company. Fix the Station ID on this order or in HubSpot, then run "Sync to HubSpot".', 'hubspot-sync-milli' ),
+                    $station_id
+                )
+            );
+            return null;
+        }
+
+        if ( count( $company_ids ) > 1 ) {
+            $this->add_order_note_once(
+                $order,
+                'station_multiple_' . $station_id,
+                sprintf(
+                    /* translators: 1: VA Station ID, 2: HubSpot company IDs, 3: chosen company ID */
+                    __( 'HubSpot: more than one company has Station %1$s (%2$s). The deal was associated with company %3$s.', 'hubspot-sync-milli' ),
+                    $station_id,
+                    implode( ', ', $company_ids ),
+                    $company_ids[0]
+                )
+            );
+        }
+
+        return $company_ids[0];
+    }
+
+    /**
+     * Find the contact's company: its primary company in HubSpot, else a
+     * company whose domain matches the billing email's domain.
+     *
+     * HubSpot links new contacts to companies by domain a few seconds after
+     * they're created, so the domain search covers the first sync.
+     *
+     * @param WC_Order $order
+     * @return string|null Company ID.
+     */
+    private function find_contact_company( $order ) {
+        $contact_id = (string) $order->get_meta( 'hubspot_contact_id', true );
+
+        if ( $contact_id ) {
+            $associations = $this->api->get_associations( 'contacts', $contact_id, 'companies' );
+
+            foreach ( (array) $associations as $association ) {
+                if ( in_array( HubSpot_Sync_Milli_HubSpot_API::ASSOC_CONTACT_TO_COMPANY_PRIMARY, $association['type_ids'], true ) ) {
+                    return $association['id'];
+                }
+            }
+
+            if ( ! empty( $associations ) ) {
+                return $associations[0]['id'];
+            }
+        }
+
+        $email  = $order->get_billing_email();
+        $domain = strtolower( (string) substr( strrchr( (string) $email, '@' ), 1 ) );
+
+        $free_domains = apply_filters( 'hubspot_sync_milli_free_email_domains', array(
+            'gmail.com', 'yahoo.com', 'hotmail.com', 'outlook.com', 'live.com', 'msn.com',
+            'aol.com', 'icloud.com', 'me.com', 'mac.com', 'comcast.net', 'att.net', 'protonmail.com',
+        ) );
+
+        if ( '' !== $domain && ! in_array( $domain, $free_domains, true ) ) {
+            $company_ids = $this->api->search_company_ids_by_property( 'domain', $domain );
+
+            if ( null === $company_ids ) {
+                return null; // API error, retry on next sync.
+            }
+
+            if ( ! empty( $company_ids ) ) {
+                return $company_ids[0];
+            }
+        }
+
+        $this->add_order_note_once(
+            $order,
+            'contact_company_not_found',
+            sprintf(
+                /* translators: %s: email address */
+                __( 'HubSpot: no company found for %s (by email domain). The deal was synced without a company. It will be retried on the next sync.', 'hubspot-sync-milli' ),
+                $email
+            )
+        );
+
+        return null;
+    }
+
+    /**
+     * Add a private order note once per key, so repeated syncs don't repeat it.
+     *
+     * @param WC_Order $order
+     * @param string   $key
+     * @param string   $note
+     */
+    private function add_order_note_once( $order, $key, $note ) {
+        $added = $order->get_meta( '_hubspot_sync_notes', true );
+        $added = is_array( $added ) ? $added : array();
+
+        if ( in_array( $key, $added, true ) ) {
+            return;
+        }
+
+        $order->add_order_note( $note );
+
+        $added[] = $key;
+        $order->update_meta_data( '_hubspot_sync_notes', $added );
+        $order->save();
+    }
+    
+    /**
      * Log debug message
      */
     private function log_debug( $message ) {
@@ -696,58 +1155,48 @@ class HubSpot_Sync_Milli_Sync_Manager {
         $this->log_debug( "Processing serial number {$serial_number} for order {$order_id}" );
         
         $updated = false;
-        $serial_already_exists = false;
         $order_serial_numbers = array();
-        
-        // Process order items to find Milli product
-        foreach ( $order->get_items() as $item ) {
-            $product_name = $item->get_name();
-            
-            // Check if this is the Milli Vaginal Dilator product
-            if ( stripos( $product_name, 'Milli Vaginal Dilator' ) !== false ) {
-                $existing_item_serials = $item->get_meta( 'Serial number', false );
-                $existing_item_serials = is_array( $existing_item_serials )
-                    ? array_values( array_filter( array_map( array( $this, 'normalize_meta_serial_value' ), $existing_item_serials ), 'strlen' ) )
-                    : array();
 
-                if ( in_array( (string) $serial_number, $existing_item_serials, true ) ) {
-                    $serial_already_exists = true;
-                    $this->log_debug( "Serial number {$serial_number} already exists on item {$item->get_id()}" );
-                    break;
-                }
-
-                // Add serial number to item meta
-                $item->add_meta_data( 'Serial number', $serial_number );
-                $item->save();
-                
-                if ( $serial_number !== 'N/A' ) {
-                    $order_serial_numbers[] = $serial_number;
-                    $updated = true;
-                    
-                    $this->log_debug( "Added serial number {$serial_number} to item {$item->get_id()}" );
-                    
-                    // Create HubSpot device record
-                    $device_result = $this->create_hubspot_device( $order, $serial_number );
-                    
-                    if ( $device_result['success'] ) {
-                        $this->log_debug( "Created HubSpot device for serial number {$serial_number}" );
-                    } else {
-                        $this->log_error( "Failed to create HubSpot device: " . $device_result['message'] );
-                    }
-                }
-                
-                break; // Only process first Milli product found
-            }
-        }
-
-        if ( $serial_already_exists ) {
+        // Already on one of the order's device items?
+        if ( HubSpot_Sync_Milli_Order_Types::find_item_with_serial( $order, $serial_number ) ) {
+            $this->log_debug( "Serial number {$serial_number} already exists on order {$order_id}" );
             return true;
         }
-        
+
+        // Device items are matched by exact SKU (or the Milli Vaginal Dilator name).
+        // Fill each item up to its quantity before moving to the next one.
+        $item = HubSpot_Sync_Milli_Order_Types::get_next_device_item( $order );
+
+        if ( $item ) {
+            $item->add_meta_data( 'Serial number', $serial_number );
+            $item->save();
+
+            if ( $serial_number !== 'N/A' ) {
+                $order_serial_numbers[] = $serial_number;
+                $updated = true;
+
+                $this->log_debug( "Added serial number {$serial_number} to item {$item->get_id()}" );
+
+                // Create HubSpot device record
+                $device_result = $this->create_hubspot_device( $order, $serial_number );
+
+                if ( $device_result['success'] ) {
+                    $this->log_debug( "Created HubSpot device for serial number {$serial_number}" );
+                } else {
+                    $this->log_error( "Failed to create HubSpot device: " . $device_result['message'] );
+                }
+            }
+        } else {
+            $this->log_error( "No device item found on order {$order_id} for serial number {$serial_number}" );
+        }
+
         if ( $updated ) {
             // Update order meta with all serial numbers
             $existing_serial_numbers = $order->get_meta( 'serial_numbers' );
             $all_serial_numbers = $existing_serial_numbers ? explode( ',', $existing_serial_numbers ) : array();
+            $all_serial_numbers = array_values( array_filter( array_map( 'trim', $all_serial_numbers ), function( $sn ) {
+                return $sn !== '' && $sn !== 'N/A';
+            } ) );
             
             // Add new serial numbers that aren't already present
             foreach ( $order_serial_numbers as $sn ) {
@@ -772,8 +1221,9 @@ class HubSpot_Sync_Milli_Sync_Manager {
             return true;
         }
         
-        if ( empty( $order_serial_numbers ) ) {
-            // If no serial numbers were added, set N/A
+        // Only mark N/A when the order has no serial numbers at all, so a
+        // serial written by ShipHero is never overwritten.
+        if ( empty( $order_serial_numbers ) && '' === trim( (string) $order->get_meta( 'serial_numbers' ) ) ) {
             $order->update_meta_data( 'serial_numbers', 'N/A' );
             $order->save();
             $this->log_debug( "Set serial numbers to N/A for order {$order_id}" );
@@ -923,6 +1373,9 @@ class HubSpot_Sync_Milli_Sync_Manager {
                 $deal_id = $deal_result['deal_id'];
                 $this->log_debug( "Created new abandoned cart deal with contact association: {$deal_id}" );
             }
+            
+            // Line items for the cart (only rewritten when the cart changes)
+            $this->sync_cart_line_items( $cart_data, $deal_id );
             
             return array(
                 'success' => true,
@@ -1159,7 +1612,10 @@ class HubSpot_Sync_Milli_Sync_Manager {
             'amount' => (string) round( floatval( $cart_data['cart_total'] ), 2 ),
             'dealstage' => $settings['deal_stages']['abandoned'] ?? '',
             'cart_hash' => $cart_data['cart_hash'], // Use standard property name
-            'order_source' => 'abandoned_cart'
+            'order_source' => 'abandoned_cart',
+            'dealtype' => HubSpot_Sync_Milli_Order_Types::get_deal_type_for_skus(
+                HubSpot_Sync_Milli_Order_Types::get_cart_skus( $cart_data['cart_items'] ?? array() )
+            )
         );
         
         // Only add pipeline if it's configured
@@ -1255,6 +1711,9 @@ class HubSpot_Sync_Milli_Sync_Manager {
         if ( ! empty( $coupons ) ) {
             $deal_data['coupon_codes'] = implode( ', ', $coupons );
         }
+
+        // Deal Type and VA Station ID
+        $deal_data = array_merge( $deal_data, $this->get_order_type_deal_properties( $order ) );
         
         return $deal_data;
     }

@@ -52,35 +52,95 @@ class HubSpot_Sync_Milli_HubSpot_API {
     }
     
     /**
-     * Test API connection
+     * Test API connection.
+     *
+     * Reads one record of each object type the plugin uses, so a Service Key
+     * missing a scope is caught here instead of when an order fails to sync.
+     * Write scopes can't be checked without writing data.
      */
     public function test_connection() {
         if ( ! $this->client ) {
             return array(
                 'success' => false,
-                'message' => __( 'Could not initialize HubSpot client. Check your API token.', 'hubspot-sync-milli' )
+                'message' => __( 'Could not initialize HubSpot client. Check your HubSpot Service Key.', 'hubspot-sync-milli' )
             );
         }
-        
-        try {
-            // Try to get a simple contacts list (with limit 1 to minimize API usage)
-            $contacts = $this->client->crm()->contacts()->basicApi()->getPage( 1 );
-            
-            return array(
-                'success' => true,
-                'message' => __( 'Connection successful!', 'hubspot-sync-milli' ),
-                'data' => array(
-                    'total_contacts' => count( $contacts->getResults() ),
-                    'api_working' => true
-                )
-            );
-            
-        } catch ( Exception $e ) {
+
+        $client = $this->client;
+        $checks = array(
+            'contacts' => array(
+                'label'  => __( 'Contacts', 'hubspot-sync-milli' ),
+                'scopes' => 'crm.objects.contacts.read / write',
+                'call'   => function() use ( $client ) { $client->crm()->contacts()->basicApi()->getPage( 1 ); },
+            ),
+            'companies' => array(
+                'label'  => __( 'Companies', 'hubspot-sync-milli' ),
+                'scopes' => 'crm.objects.companies.read / write',
+                'call'   => function() use ( $client ) { $client->crm()->companies()->basicApi()->getPage( 1 ); },
+            ),
+            'deals' => array(
+                'label'  => __( 'Deals', 'hubspot-sync-milli' ),
+                'scopes' => 'crm.objects.deals.read / write',
+                'call'   => function() use ( $client ) { $client->crm()->deals()->basicApi()->getPage( 1 ); },
+            ),
+            'line_items' => array(
+                'label'  => __( 'Line items', 'hubspot-sync-milli' ),
+                'scopes' => 'crm.objects.line_items.read / write',
+                'call'   => function() use ( $client ) { $client->crm()->lineItems()->basicApi()->getPage( 1 ); },
+            ),
+            'products' => array(
+                'label'  => __( 'Products', 'hubspot-sync-milli' ),
+                'scopes' => 'e-commerce',
+                'call'   => function() use ( $client ) { $client->crm()->products()->basicApi()->getPage( 1 ); },
+            ),
+            'devices' => array(
+                'label'  => __( 'Devices (custom object)', 'hubspot-sync-milli' ),
+                'scopes' => 'crm.objects.custom.read / write',
+                'call'   => function() use ( $client ) { $client->crm()->objects()->basicApi()->getPage( 'devices', 1 ); },
+            ),
+        );
+
+        $results = array();
+        $failed  = array();
+
+        foreach ( $checks as $key => $check ) {
+            try {
+                call_user_func( $check['call'] );
+                $results[ $key ] = array( 'label' => $check['label'], 'ok' => true );
+            } catch ( Exception $e ) {
+                $code = (int) $e->getCode();
+
+                if ( 401 === $code ) {
+                    return array(
+                        'success' => false,
+                        'message' => __( 'HubSpot rejected the key (401). Check that the Service Key is correct and has not been rotated or deleted.', 'hubspot-sync-milli' )
+                    );
+                }
+
+                $reason = 403 === $code
+                    /* translators: %s: HubSpot scope names */
+                    ? sprintf( __( 'missing scope: %s', 'hubspot-sync-milli' ), $check['scopes'] )
+                    : $e->getMessage();
+
+                $results[ $key ] = array( 'label' => $check['label'], 'ok' => false, 'reason' => $reason );
+                $failed[]        = $check['label'] . ' (' . $reason . ')';
+            }
+        }
+
+        if ( ! empty( $failed ) ) {
             return array(
                 'success' => false,
-                'message' => sprintf( __( 'Connection failed: %s', 'hubspot-sync-milli' ), $e->getMessage() )
+                /* translators: %s: list of failed checks */
+                'message' => sprintf( __( 'Connected, but the key can\'t read: %s', 'hubspot-sync-milli' ), implode( '; ', $failed ) ),
+                'checks'  => $results
             );
         }
+
+        return array(
+            'success' => true,
+            'message' => __( 'Connection successful! The key can read contacts, companies, deals, line items, products and devices.', 'hubspot-sync-milli' ),
+            'checks'  => $results
+        );
     }
     
     /**
@@ -641,6 +701,292 @@ class HubSpot_Sync_Milli_HubSpot_API {
         }
     }
     
+    /**
+     * HubSpot-defined association type IDs used by the order sync.
+     */
+    const ASSOC_DEAL_TO_COMPANY_PRIMARY    = 5;
+    const ASSOC_LINE_ITEM_TO_DEAL          = 20;
+    const ASSOC_CONTACT_TO_COMPANY_PRIMARY = 1;
+
+    /**
+     * Search companies where a property equals a value.
+     *
+     * @param string $property Company property name.
+     * @param string $value    Value to match.
+     * @return array Company IDs (may be empty). Null on API error.
+     */
+    public function search_company_ids_by_property( $property, $value ) {
+        if ( ! $this->client || '' === (string) $value ) {
+            return array();
+        }
+
+        try {
+            $filter = new \HubSpot\Client\Crm\Companies\Model\Filter();
+            $filter->setOperator( 'EQ' )
+                   ->setPropertyName( $property )
+                   ->setValue( (string) $value );
+
+            $filter_group = new \HubSpot\Client\Crm\Companies\Model\FilterGroup();
+            $filter_group->setFilters( array( $filter ) );
+
+            $search_request = new \HubSpot\Client\Crm\Companies\Model\PublicObjectSearchRequest();
+            $search_request->setFilterGroups( array( $filter_group ) );
+            $search_request->setProperties( array( 'name', $property ) );
+            $search_request->setLimit( 10 );
+
+            $results = $this->client->crm()->companies()->searchApi()->doSearch( $search_request );
+
+            $ids = array();
+            foreach ( (array) $results->getResults() as $company ) {
+                $ids[] = (string) $company->getId();
+            }
+
+            return $ids;
+
+        } catch ( Exception $e ) {
+            $this->log_api_exception( "Search companies by {$property}", $e );
+            return null;
+        }
+    }
+
+    /**
+     * Update company properties.
+     *
+     * @param string $company_id
+     * @param array  $properties
+     * @return bool
+     */
+    public function update_company( $company_id, $properties ) {
+        if ( ! $this->client ) {
+            return false;
+        }
+
+        try {
+            $input = new \HubSpot\Client\Crm\Companies\Model\SimplePublicObjectInput();
+            $input->setProperties( $properties );
+
+            $this->client->crm()->companies()->basicApi()->update( $company_id, $input );
+            return true;
+
+        } catch ( Exception $e ) {
+            $this->log_api_exception( "Update company {$company_id}", $e );
+            return false;
+        }
+    }
+
+    /**
+     * Get the IDs of objects associated with a record (v4 associations).
+     *
+     * @param string $from_type e.g. deals, contacts.
+     * @param string $from_id
+     * @param string $to_type   e.g. companies, line_items.
+     * @return array|null List of [ 'id' => string, 'type_ids' => int[] ], null on API error.
+     */
+    public function get_associations( $from_type, $from_id, $to_type ) {
+        if ( ! $this->client ) {
+            return null;
+        }
+
+        try {
+            $associations = array();
+            $after        = null;
+
+            do {
+                $page = $this->client->crm()->associations()->v4()->basicApi()->getPage( $from_type, $from_id, $to_type, $after, 500 );
+
+                foreach ( (array) $page->getResults() as $result ) {
+                    $type_ids = array();
+                    foreach ( (array) $result->getAssociationTypes() as $type ) {
+                        $type_ids[] = (int) $type->getTypeId();
+                    }
+
+                    $associations[] = array(
+                        'id'       => (string) $result->getToObjectId(),
+                        'type_ids' => $type_ids,
+                    );
+                }
+
+                $paging = $page->getPaging();
+                $after  = ( $paging && $paging->getNext() ) ? $paging->getNext()->getAfter() : null;
+            } while ( $after );
+
+            return $associations;
+
+        } catch ( Exception $e ) {
+            $this->log_api_exception( "Get {$from_type} {$from_id} -> {$to_type} associations", $e );
+            return null;
+        }
+    }
+
+    /**
+     * Associate two records with a HubSpot-defined association type (v4).
+     *
+     * @return bool
+     */
+    public function associate( $from_type, $from_id, $to_type, $to_id, $association_type_id ) {
+        if ( ! $this->client ) {
+            return false;
+        }
+
+        try {
+            $spec = new \HubSpot\Client\Crm\Associations\V4\Model\AssociationSpec();
+            $spec->setAssociationCategory( \HubSpot\Client\Crm\Associations\V4\Model\AssociationSpec::ASSOCIATION_CATEGORY_HUBSPOT_DEFINED )
+                 ->setAssociationTypeId( (int) $association_type_id );
+
+            $this->client->crm()->associations()->v4()->basicApi()->create( $from_type, $from_id, $to_type, $to_id, array( $spec ) );
+            return true;
+
+        } catch ( Exception $e ) {
+            $this->log_api_exception( "Associate {$from_type} {$from_id} -> {$to_type} {$to_id}", $e );
+            return false;
+        }
+    }
+
+    /**
+     * Remove all associations between two records (v4).
+     *
+     * @return bool
+     */
+    public function remove_association( $from_type, $from_id, $to_type, $to_id ) {
+        if ( ! $this->client ) {
+            return false;
+        }
+
+        try {
+            $this->client->crm()->associations()->v4()->basicApi()->archive( $from_type, $from_id, $to_type, $to_id );
+            return true;
+
+        } catch ( Exception $e ) {
+            $this->log_api_exception( "Remove association {$from_type} {$from_id} -> {$to_type} {$to_id}", $e );
+            return false;
+        }
+    }
+
+    /**
+     * Find a HubSpot product ID by SKU (cached per request).
+     *
+     * @param string $sku
+     * @return string Product ID, or '' when not found.
+     */
+    public function get_product_id_by_sku( $sku ) {
+        static $cache = array();
+
+        $sku = trim( (string) $sku );
+        if ( ! $this->client || '' === $sku ) {
+            return '';
+        }
+
+        if ( array_key_exists( $sku, $cache ) ) {
+            return $cache[ $sku ];
+        }
+
+        try {
+            $filter = new \HubSpot\Client\Crm\Products\Model\Filter();
+            $filter->setOperator( 'EQ' )
+                   ->setPropertyName( 'hs_sku' )
+                   ->setValue( $sku );
+
+            $filter_group = new \HubSpot\Client\Crm\Products\Model\FilterGroup();
+            $filter_group->setFilters( array( $filter ) );
+
+            $search_request = new \HubSpot\Client\Crm\Products\Model\PublicObjectSearchRequest();
+            $search_request->setFilterGroups( array( $filter_group ) );
+            $search_request->setProperties( array( 'name', 'hs_sku' ) );
+            $search_request->setLimit( 10 );
+
+            $results = $this->client->crm()->products()->searchApi()->doSearch( $search_request );
+
+            // HubSpot's EQ search is case-insensitive; require an exact SKU match.
+            $cache[ $sku ] = '';
+            foreach ( (array) $results->getResults() as $product ) {
+                $properties = $product->getProperties();
+                if ( isset( $properties['hs_sku'] ) && $properties['hs_sku'] === $sku ) {
+                    $cache[ $sku ] = (string) $product->getId();
+                    break;
+                }
+            }
+
+            return $cache[ $sku ];
+
+        } catch ( Exception $e ) {
+            $this->log_api_exception( "Search product by SKU {$sku}", $e );
+            return '';
+        }
+    }
+
+    /**
+     * Create a line item associated with a deal.
+     *
+     * @param array  $properties Line item properties.
+     * @param string $deal_id
+     * @return string|false Line item ID.
+     */
+    public function create_deal_line_item( $properties, $deal_id ) {
+        if ( ! $this->client ) {
+            return false;
+        }
+
+        try {
+            $spec = new \HubSpot\Client\Crm\LineItems\Model\AssociationSpec();
+            $spec->setAssociationCategory( 'HUBSPOT_DEFINED' )
+                 ->setAssociationTypeId( self::ASSOC_LINE_ITEM_TO_DEAL );
+
+            $to = new \HubSpot\Client\Crm\LineItems\Model\PublicObjectId();
+            $to->setId( (string) $deal_id );
+
+            $association = new \HubSpot\Client\Crm\LineItems\Model\PublicAssociationsForObject();
+            $association->setTypes( array( $spec ) )
+                        ->setTo( $to );
+
+            $input = new \HubSpot\Client\Crm\LineItems\Model\SimplePublicObjectInputForCreate();
+            $input->setProperties( $properties )
+                  ->setAssociations( array( $association ) );
+
+            $line_item = $this->client->crm()->lineItems()->basicApi()->create( $input );
+            return (string) $line_item->getId();
+
+        } catch ( Exception $e ) {
+            $this->log_api_exception( "Create line item for deal {$deal_id}", $e );
+            return false;
+        }
+    }
+
+    /**
+     * Delete (archive) a line item.
+     *
+     * @param string $line_item_id
+     * @return bool
+     */
+    public function delete_line_item( $line_item_id ) {
+        if ( ! $this->client ) {
+            return false;
+        }
+
+        try {
+            $this->client->crm()->lineItems()->basicApi()->archive( $line_item_id );
+            return true;
+
+        } catch ( Exception $e ) {
+            $this->log_api_exception( "Delete line item {$line_item_id}", $e );
+            return false;
+        }
+    }
+
+    /**
+     * Log an API exception with the response body when available.
+     *
+     * @param string    $context
+     * @param Exception $e
+     */
+    private function log_api_exception( $context, $e ) {
+        error_log( '[HubSpot Sync - Milli] ERROR: ' . $context . ' failed: ' . $e->getMessage() );
+
+        if ( method_exists( $e, 'getResponseBody' ) && $e->getResponseBody() ) {
+            $body = $e->getResponseBody();
+            error_log( '[HubSpot Sync - Milli] ERROR: ' . $context . ' response: ' . ( is_string( $body ) ? $body : wp_json_encode( $body ) ) );
+        }
+    }
+
     /**
      * Get association type ID for common association types
      */
