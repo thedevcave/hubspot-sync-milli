@@ -66,10 +66,45 @@ class HubSpot_Sync_Milli_Checkout_Fields_Simple {
     }
 
     /**
+     * Whether the referral question is turned on in the plugin settings.
+     *
+     * @return bool
+     */
+    private function referral_enabled() {
+        return ! empty( $this->settings['enable_checkout_fields'] ) && ( $this->settings['sync_contact_fields'] ?? true );
+    }
+
+    /**
+     * Render the required Station ID field for materna_admin users.
+     *
+     * @param WC_Checkout $checkout
+     */
+    private function render_station_field( $checkout ) {
+        echo '<div id="hubspot-station-checkout-field">';
+        echo '<h3 style="margin-top: 30px;padding: 0;font-size: 26px;color: #85334e;">' . esc_html__( 'Station ID', 'hubspot-sync-milli' ) . ' <sup style="color: #ff0000;">*</sup></h3>';
+
+        woocommerce_form_field( 'va_station_id', array(
+            'type'        => 'text',
+            'label'       => esc_html__( 'Station ID', 'hubspot-sync-milli' ),
+            'label_class' => array( 'screen-reader-text' ),
+            'placeholder' => esc_attr__( 'Enter the Station ID for this order', 'hubspot-sync-milli' ),
+            'required'    => true,
+            'class'       => array( 'form-row-wide' ),
+            'maxlength'   => 50,
+        ), $checkout->get_value( 'va_station_id' ) );
+
+        echo '</div>';
+    }
+
+    /**
      * Render checkout fields
      */
     public function render_fields( $checkout ) {
-        if ( ! $this->should_show_fields() ) {
+        if ( HubSpot_Sync_Milli_Order_Types::user_requires_station_id() ) {
+            $this->render_station_field( $checkout );
+        }
+
+        if ( ! $this->referral_enabled() || ! $this->should_show_fields() ) {
             return;
         }
 
@@ -285,6 +320,17 @@ class HubSpot_Sync_Milli_Checkout_Fields_Simple {
      * Save checkout fields
      */
     public function save_fields( $order_id ) {
+        // Station ID (materna_admin only), saved regardless of the referral settings
+        if ( isset( $_POST['va_station_id'] ) && HubSpot_Sync_Milli_Order_Types::user_requires_station_id() ) {
+            $station_order = wc_get_order( $order_id );
+            $station_id    = trim( sanitize_text_field( wp_unslash( $_POST['va_station_id'] ) ) );
+
+            if ( $station_order && '' !== $station_id ) {
+                $station_order->update_meta_data( HubSpot_Sync_Milli_Order_Types::STATION_META_KEY, $station_id );
+                $station_order->save();
+            }
+        }
+
         // Check if contact sync and checkout fields are both enabled
         if ( ! ( $this->settings['sync_contact_fields'] ?? true ) || ! ( $this->settings['enable_checkout_fields'] ?? true ) ) {
             return;

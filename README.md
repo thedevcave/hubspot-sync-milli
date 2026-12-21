@@ -429,6 +429,16 @@ For enterprise implementation, custom development, or technical support:
 
 ## 🔄 Changelog
 
+### Version 1.1.0 - Clinic Orders on the Main Site
+- ✨ **New**: Deal Type (`dealtype`) set from exact SKUs: VA, HCP Drop-Ship, Demo Unit or eCommerce (priority VA > HCP Drop-Ship > Demo Unit > eCommerce)
+- ✨ **New**: Order and cart line items synced to the deal, linked to HubSpot Products by SKU
+- ✨ **New**: `purchased_demo_unit` set on the contact and company for demo unit orders
+- ✨ **New**: Required Station ID checkout field for `materna_admin` users, saved to the deal as `va_station_id` and editable on the order screen
+- ✨ **New**: VA deals associated with the company whose `station` matches the Station ID; HCP and Demo deals with the contact's company (by email domain). Private order notes when no company is found
+- 🔧 **Enhanced**: Serial numbers matched to order items by exact SKU and filled by quantity
+- 🛡️ **Fixed**: Serial numbers written by ShipHero could be overwritten with `N/A`
+- 🛡️ **Fixed**: ShipHero backfill no longer matches SKUs by prefix (`FG0330_` matched every clinic SKU)
+
 ### Version 1.0.1 - Simplified Checkout Fields
 - ✨ **New**: Simplified checkout fields implementation option
 - ✨ **New**: Single healthcare provider referral question (`class-checkout-fields-simple.php`)

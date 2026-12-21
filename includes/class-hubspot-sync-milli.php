@@ -68,11 +68,19 @@ class HubSpot_Sync_Milli {
         add_action( 'woocommerce_checkout_order_processed', array( $this, 'on_order_processed' ), 20, 3 );
         add_action( 'woocommerce_order_status_changed', array( $this, 'on_order_status_changed' ), 10, 4 );
         
-        // Custom checkout fields (only if enabled)
-        if ( ! empty( $this->settings['enable_checkout_fields'] ) ) {
+        // Custom checkout fields. The simple checkout class always handles the
+        // materna_admin Station ID field and checks the referral question's
+        // settings itself; the full checkout fields only load when enabled.
+        $use_simple_checkout = defined( 'HUBSPOT_SYNC_MILLI_USE_SIMPLE_CHECKOUT' ) && HUBSPOT_SYNC_MILLI_USE_SIMPLE_CHECKOUT;
+        if ( $use_simple_checkout || ! empty( $this->settings['enable_checkout_fields'] ) ) {
             add_action( 'woocommerce_after_order_notes', array( $this, 'add_checkout_fields' ) );
             add_action( 'woocommerce_checkout_update_order_meta', array( $this, 'save_checkout_fields' ) );
         }
+
+        // VA Station ID: required at checkout for materna_admin, editable on the order screen
+        add_action( 'woocommerce_checkout_process', array( $this, 'validate_station_id' ) );
+        add_action( 'woocommerce_admin_order_data_after_billing_address', array( $this, 'render_admin_station_id' ) );
+        add_action( 'woocommerce_process_shop_order_meta', array( $this, 'save_admin_station_id' ), 20 );
         
         // Async processing
         add_action( 'hubspot_sync_milli_cron', array( $this, 'process_sync' ) );
@@ -119,6 +127,7 @@ class HubSpot_Sync_Milli {
             require_once HUBSPOT_SYNC_MILLI_PLUGIN_DIR . 'includes/class-checkout-fields.php';
         }
         
+        require_once HUBSPOT_SYNC_MILLI_PLUGIN_DIR . 'includes/class-order-types.php';
         require_once HUBSPOT_SYNC_MILLI_PLUGIN_DIR . 'includes/class-sync-manager.php';
         require_once HUBSPOT_SYNC_MILLI_PLUGIN_DIR . 'includes/class-serial-number-manager.php';
         require_once HUBSPOT_SYNC_MILLI_PLUGIN_DIR . 'includes/class-abandoned-cart-tracker.php';
@@ -452,6 +461,73 @@ class HubSpot_Sync_Milli {
         $checkout_fields->save_fields( $order_id );
     }
     
+    /**
+     * Require a Station ID at checkout for materna_admin users.
+     */
+    public function validate_station_id() {
+        if ( ! HubSpot_Sync_Milli_Order_Types::user_requires_station_id() ) {
+            return;
+        }
+
+        $station_id = isset( $_POST['va_station_id'] ) ? trim( sanitize_text_field( wp_unslash( $_POST['va_station_id'] ) ) ) : '';
+
+        if ( '' === $station_id ) {
+            wc_add_notice( __( 'Please enter the Station ID for this order.', 'hubspot-sync-milli' ), 'error' );
+        }
+    }
+
+    /**
+     * Show an editable Station ID field on the admin order screen for VA orders.
+     *
+     * @param WC_Order $order
+     */
+    public function render_admin_station_id( $order ) {
+        $station_id = HubSpot_Sync_Milli_Order_Types::get_order_station_id( $order );
+        $customer   = $order->get_customer_id() ? get_userdata( $order->get_customer_id() ) : null;
+
+        if ( '' === $station_id
+            && ! ( $customer && HubSpot_Sync_Milli_Order_Types::user_requires_station_id( $customer ) )
+            && HubSpot_Sync_Milli_Order_Types::DEAL_TYPE_VA !== HubSpot_Sync_Milli_Order_Types::get_order_deal_type( $order )
+        ) {
+            return;
+        }
+
+        wp_nonce_field( 'hubspot_sync_milli_station_id', 'hubspot_sync_milli_station_id_nonce' );
+        ?>
+        <p class="form-field form-field-wide">
+            <label for="hubspot_sync_milli_va_station_id"><?php esc_html_e( 'VA Station ID', 'hubspot-sync-milli' ); ?></label>
+            <input type="text" id="hubspot_sync_milli_va_station_id" name="hubspot_sync_milli_va_station_id" value="<?php echo esc_attr( $station_id ); ?>" />
+            <span class="description"><?php esc_html_e( 'After changing it, run "Sync to HubSpot" to update the deal\'s company.', 'hubspot-sync-milli' ); ?></span>
+        </p>
+        <?php
+    }
+
+    /**
+     * Save the Station ID edited on the admin order screen.
+     *
+     * @param int $order_id
+     */
+    public function save_admin_station_id( $order_id ) {
+        if ( ! isset( $_POST['hubspot_sync_milli_station_id_nonce'], $_POST['hubspot_sync_milli_va_station_id'] )
+            || ! wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['hubspot_sync_milli_station_id_nonce'] ) ), 'hubspot_sync_milli_station_id' )
+            || ! current_user_can( 'edit_shop_orders' )
+        ) {
+            return;
+        }
+
+        $order = wc_get_order( $order_id );
+        if ( ! $order ) {
+            return;
+        }
+
+        $station_id = trim( sanitize_text_field( wp_unslash( $_POST['hubspot_sync_milli_va_station_id'] ) ) );
+
+        if ( $station_id !== HubSpot_Sync_Milli_Order_Types::get_order_station_id( $order ) ) {
+            $order->update_meta_data( HubSpot_Sync_Milli_Order_Types::STATION_META_KEY, $station_id );
+            $order->save();
+        }
+    }
+
     /**
      * Add order actions
      */
@@ -1016,8 +1092,8 @@ class HubSpot_Sync_Milli {
         
         $product_name = $item->get_name();
         
-        // Check if this is a Milli product that needs serial number processing
-        if ( stripos( $product_name, 'Milli Vaginal Dilator' ) !== false ) {
+        // Check if this is a device product that needs serial number processing
+        if ( HubSpot_Sync_Milli_Order_Types::is_device_item( $item ) ) {
             $this->log_debug( "Milli product added to order {$order_id}, item {$item_id}" );
             
             // Hook for external systems to add serial numbers
