@@ -55,25 +55,29 @@ A comprehensive WordPress plugin that provides complete WooCommerce-to-HubSpot i
 - WordPress 5.0+
 - WooCommerce 4.0+  
 - PHP 7.4+
-- HubSpot Private App with CRM permissions
+- HubSpot Service Key with the scopes below
 
 ## ⚡ Quick Configuration
 
 ### 1. HubSpot API Setup
-Create a HubSpot Private App with these scopes:
+Create a HubSpot **Service Key** (Settings > Integrations > Service Keys) with these scopes:
 ```
 • crm.objects.contacts.read
 • crm.objects.contacts.write
-• crm.objects.deals.read
-• crm.objects.deals.write
 • crm.objects.companies.read
 • crm.objects.companies.write
-• crm.objects.custom.read
+• crm.objects.deals.read
+• crm.objects.deals.write
+• crm.objects.line_items.read
+• crm.objects.line_items.write
+• e-commerce                     (HubSpot Products, matched by SKU)
+• crm.objects.custom.read        (Devices custom object)
 • crm.objects.custom.write
 ```
+Service Keys replace legacy private apps, which HubSpot no longer lets you create. A key can only be given scopes that the user creating it already has. After saving the key, click **Test Connection**: it checks that the key can read each object above and names any missing scope. See [HubSpot Setup](HUBSPOT-SETUP.md) for moving off a legacy private app.
 
 ### 2. Essential Settings
-- **API Token**: Your HubSpot Private App access token
+- **HubSpot Service Key**: The Service Key created above
 - **Site Prefix**: Unique identifier for this site (e.g., "MyStore")
 - **Deal Pipeline**: HubSpot pipeline ID for WooCommerce deals
 - **Owner ID**: Default HubSpot owner for new contacts/deals
@@ -362,8 +366,8 @@ add_filter('hubspot_sync_milli_device_data', 'modify_device_data', 10, 2);
 ### Common Issues
 
 **❌ Connection Test Failed**
-- Verify API token format and permissions
-- Check HubSpot app scopes include CRM read/write
+- Verify the Service Key is correct and hasn't been rotated or deleted
+- Click **Test Connection**: it names any scope the key is missing
 - Ensure token belongs to correct portal
 
 **❌ Duplicate Deals Created**  
@@ -444,6 +448,8 @@ For enterprise implementation, custom development, or technical support:
 - 🔧 **Enhanced**: Serial numbers matched to order items by exact SKU and filled by quantity
 - 🛡️ **Fixed**: Serial numbers written by ShipHero could be overwritten with `N/A`
 - 🛡️ **Fixed**: ShipHero backfill no longer matches SKUs by prefix (`FG0330_` matched every clinic SKU)
+- 🔧 **Enhanced**: Authenticates with a HubSpot Service Key instead of a legacy private app (legacy tokens still work)
+- 🔧 **Enhanced**: Test Connection checks every object the plugin uses and names missing scopes
 
 ### Version 1.0.1 - Simplified Checkout Fields
 - ✨ **New**: Simplified checkout fields implementation option

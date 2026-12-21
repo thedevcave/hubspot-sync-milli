@@ -17,7 +17,7 @@
             
             if (!apiToken) {
                 $status.removeClass('success error').addClass('error')
-                       .text(hubspotSyncMilli.strings.error + ' API token is required.');
+                       .text(hubspotSyncMilli.strings.error + ' A HubSpot Service Key is required.');
                 return;
             }
             
@@ -37,7 +37,7 @@
                 success: function(response) {
                     if (response.success) {
                         $status.removeClass('error').addClass('success')
-                               .text(hubspotSyncMilli.strings.success);
+                               .text((response.data && response.data.message) || hubspotSyncMilli.strings.success);
                         
                         if (response.data && response.data.portal_id) {
                             $status.append(' Portal ID: ' + response.data.portal_id);

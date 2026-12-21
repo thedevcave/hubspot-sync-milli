@@ -52,35 +52,95 @@ class HubSpot_Sync_Milli_HubSpot_API {
     }
     
     /**
-     * Test API connection
+     * Test API connection.
+     *
+     * Reads one record of each object type the plugin uses, so a Service Key
+     * missing a scope is caught here instead of when an order fails to sync.
+     * Write scopes can't be checked without writing data.
      */
     public function test_connection() {
         if ( ! $this->client ) {
             return array(
                 'success' => false,
-                'message' => __( 'Could not initialize HubSpot client. Check your API token.', 'hubspot-sync-milli' )
+                'message' => __( 'Could not initialize HubSpot client. Check your HubSpot Service Key.', 'hubspot-sync-milli' )
             );
         }
-        
-        try {
-            // Try to get a simple contacts list (with limit 1 to minimize API usage)
-            $contacts = $this->client->crm()->contacts()->basicApi()->getPage( 1 );
-            
-            return array(
-                'success' => true,
-                'message' => __( 'Connection successful!', 'hubspot-sync-milli' ),
-                'data' => array(
-                    'total_contacts' => count( $contacts->getResults() ),
-                    'api_working' => true
-                )
-            );
-            
-        } catch ( Exception $e ) {
+
+        $client = $this->client;
+        $checks = array(
+            'contacts' => array(
+                'label'  => __( 'Contacts', 'hubspot-sync-milli' ),
+                'scopes' => 'crm.objects.contacts.read / write',
+                'call'   => function() use ( $client ) { $client->crm()->contacts()->basicApi()->getPage( 1 ); },
+            ),
+            'companies' => array(
+                'label'  => __( 'Companies', 'hubspot-sync-milli' ),
+                'scopes' => 'crm.objects.companies.read / write',
+                'call'   => function() use ( $client ) { $client->crm()->companies()->basicApi()->getPage( 1 ); },
+            ),
+            'deals' => array(
+                'label'  => __( 'Deals', 'hubspot-sync-milli' ),
+                'scopes' => 'crm.objects.deals.read / write',
+                'call'   => function() use ( $client ) { $client->crm()->deals()->basicApi()->getPage( 1 ); },
+            ),
+            'line_items' => array(
+                'label'  => __( 'Line items', 'hubspot-sync-milli' ),
+                'scopes' => 'crm.objects.line_items.read / write',
+                'call'   => function() use ( $client ) { $client->crm()->lineItems()->basicApi()->getPage( 1 ); },
+            ),
+            'products' => array(
+                'label'  => __( 'Products', 'hubspot-sync-milli' ),
+                'scopes' => 'e-commerce',
+                'call'   => function() use ( $client ) { $client->crm()->products()->basicApi()->getPage( 1 ); },
+            ),
+            'devices' => array(
+                'label'  => __( 'Devices (custom object)', 'hubspot-sync-milli' ),
+                'scopes' => 'crm.objects.custom.read / write',
+                'call'   => function() use ( $client ) { $client->crm()->objects()->basicApi()->getPage( 'devices', 1 ); },
+            ),
+        );
+
+        $results = array();
+        $failed  = array();
+
+        foreach ( $checks as $key => $check ) {
+            try {
+                call_user_func( $check['call'] );
+                $results[ $key ] = array( 'label' => $check['label'], 'ok' => true );
+            } catch ( Exception $e ) {
+                $code = (int) $e->getCode();
+
+                if ( 401 === $code ) {
+                    return array(
+                        'success' => false,
+                        'message' => __( 'HubSpot rejected the key (401). Check that the Service Key is correct and has not been rotated or deleted.', 'hubspot-sync-milli' )
+                    );
+                }
+
+                $reason = 403 === $code
+                    /* translators: %s: HubSpot scope names */
+                    ? sprintf( __( 'missing scope: %s', 'hubspot-sync-milli' ), $check['scopes'] )
+                    : $e->getMessage();
+
+                $results[ $key ] = array( 'label' => $check['label'], 'ok' => false, 'reason' => $reason );
+                $failed[]        = $check['label'] . ' (' . $reason . ')';
+            }
+        }
+
+        if ( ! empty( $failed ) ) {
             return array(
                 'success' => false,
-                'message' => sprintf( __( 'Connection failed: %s', 'hubspot-sync-milli' ), $e->getMessage() )
+                /* translators: %s: list of failed checks */
+                'message' => sprintf( __( 'Connected, but the key can\'t read: %s', 'hubspot-sync-milli' ), implode( '; ', $failed ) ),
+                'checks'  => $results
             );
         }
+
+        return array(
+            'success' => true,
+            'message' => __( 'Connection successful! The key can read contacts, companies, deals, line items, products and devices.', 'hubspot-sync-milli' ),
+            'checks'  => $results
+        );
     }
     
     /**

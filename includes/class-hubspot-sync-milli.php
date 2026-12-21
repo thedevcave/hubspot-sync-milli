@@ -903,7 +903,7 @@ class HubSpot_Sync_Milli {
         $api_token = sanitize_text_field( $_POST['api_token'] ?? '' );
         
         if ( empty( $api_token ) ) {
-            wp_send_json_error( 'API token is required' );
+            wp_send_json_error( 'A HubSpot Service Key is required' );
         }
         
         // Test API connection
