@@ -44,9 +44,35 @@ class HubSpot_Sync_Milli_Checkout_Fields_Simple {
     }
     
     /**
+     * Roles that should not be asked the provider referral question.
+     *
+     * @var array
+     */
+    private $excluded_roles = array( 'clinic_customer', 'materna_admin' );
+
+    /**
+     * Whether the current user should see the provider referral question.
+     *
+     * @return bool
+     */
+    private function should_show_fields() {
+        $user = wp_get_current_user();
+
+        if ( ! $user || ! $user->exists() ) {
+            return true;
+        }
+
+        return ! array_intersect( $this->excluded_roles, (array) $user->roles );
+    }
+
+    /**
      * Render checkout fields
      */
     public function render_fields( $checkout ) {
+        if ( ! $this->should_show_fields() ) {
+            return;
+        }
+
         echo '<div id="hubspot-simple-checkout-fields">';
         echo '<h3 style="margin-top: 30px;padding: 0;font-size: 26px;color: #85334e;">' . esc_html__( 'Were you referred by a healthcare provider?', 'hubspot-sync-milli' ) . ' <sup style="color: #ff0000;">*</sup></h3>';
         
@@ -221,6 +247,11 @@ class HubSpot_Sync_Milli_Checkout_Fields_Simple {
      * Validate checkout fields
      */
     public function validate_fields() {
+        // Field isn't shown to excluded roles, so don't require it.
+        if ( ! $this->should_show_fields() ) {
+            return true;
+        }
+
         // Clear any existing validation state
         $field_value = isset( $_POST['provider_referred'] ) ? sanitize_text_field( $_POST['provider_referred'] ) : '';
         
